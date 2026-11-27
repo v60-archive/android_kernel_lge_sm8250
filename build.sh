@@ -10,12 +10,14 @@ TARGET_DEVICE=$1
 
 if [ -z "$1" ]; then
     echo "Error: No argument provided, please specific a target device." 
-    echo "If you need KernelSU, please add [ksu] as the second arg."
+    echo "Optional args: [ksu] [nethunter]"
     echo "Examples:"
     echo "Build for timelm without KernelSU:"
     echo "    bash build.sh timelm"
     echo "Build for timelm with KernelSU:"
     echo "    bash build.sh timelm ksu"
+    echo "Build for evox with KernelSU and NetHunter:"
+    echo "    bash build.sh evox ksu nethunter"
     exit 1
 fi
 
@@ -88,16 +90,35 @@ clang --version
 
 
 
-KSU_ZIP_STR=NoKernelSU
-if [ "$2" == "ksu" ]; then
-    KSU_ENABLE=1
+KSU_ENABLE=0
+NETHUNTER_ENABLE=0
+for arg in "${@:2}"; do
+    case "$arg" in
+        ksu)
+            KSU_ENABLE=1
+            ;;
+        nethunter)
+            NETHUNTER_ENABLE=1
+            ;;
+        *)
+            echo "Warning: Unknown argument [$arg], ignoring."
+            ;;
+    esac
+done
+
+if [ $KSU_ENABLE -eq 1 ]; then
     KSU_ZIP_STR=ReSukiSU-SuSFS
 else
-    KSU_ENABLE=0
+    KSU_ZIP_STR=NoKernelSU
+fi
+
+if [ $NETHUNTER_ENABLE -eq 1 ]; then
+    KSU_ZIP_STR="${KSU_ZIP_STR}-NetHunter"
 fi
 
 
 echo "TARGET_DEVICE: $TARGET_DEVICE"
+echo "KSU_ENABLE: $KSU_ENABLE | NETHUNTER_ENABLE: $NETHUNTER_ENABLE"
 
 if [ $KSU_ENABLE -eq 1 ]; then
     echo "KSU is enabled"
@@ -108,7 +129,7 @@ else
 fi
 
 # Clear Previous Build
-rm -rf out/
+#rm -rf out/
 rm -rf anykernel/
 
 echo "Clone AnyKernel3 for packing kernel (repo: https://github.com/kiy017/AnyKernel3)"
@@ -118,6 +139,19 @@ git clone https://github.com/kiy017/AnyKernel3.git -b master --single-branch --d
 
 echo "Building Kernel......"
 make $MAKE_ARGS ${TARGET_DEVICE}_defconfig
+
+if [ $NETHUNTER_ENABLE -eq 1 ]; then
+    if [ -f "arch/arm64/configs/nethunter.config" ]; then
+        NETHUNTER_CFG="arch/arm64/configs/nethunter.config"
+    elif [ -f "nethunter.config" ]; then
+        NETHUNTER_CFG="nethunter.config"
+    else
+        echo "Error: nethunter.config not found (checked arch/arm64/configs/nethunter.config and ./nethunter.config)."
+        exit 1
+    fi
+    echo "Merging NetHunter config [$NETHUNTER_CFG] with ${TARGET_DEVICE}_defconfig..."
+    ARCH=arm64 KCONFIG_CONFIG=out/.config scripts/kconfig/merge_config.sh -m -O out out/.config "$NETHUNTER_CFG"
+fi
 
 if [ $KSU_ENABLE -eq 1 ]; then
     scripts/config --file out/.config \
@@ -134,6 +168,7 @@ if [ $KSU_ENABLE -eq 1 ]; then
     -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
     -e KSU_SUSFS_OPEN_REDIRECT \
     -e KSU_SUSFS_SUS_MAP \
+    -e KSU_SUSFS_PRIORITY_UID_FILTER \
     -e KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
     -e KSU_MULTI_MANAGER_SUPPORT \
     -e KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
@@ -149,6 +184,7 @@ scripts/config --file out/.config \
     -e REKERNEL \
     -e REKERNEL_NETWORK
 
+make $MAKE_ARGS olddefconfig
 make $MAKE_ARGS -j$(nproc)
 
 # Check if kernel image exists
@@ -190,11 +226,59 @@ if grep -q "CONFIG_MODULES=y" "out/.config"; then
     rm -rf "$MODULES_OUT"
     
 #Specify Modules path
-    make $MAKE_ARGS INSTALL_MOD_PATH="$MODULES_OUT" modules_install
+    make $MAKE_ARGS INSTALL_MOD_PATH="$MODULES_OUT" INSTALL_MOD_STRIP=1 modules_install
 
     if [ -d "$MODULES_OUT/lib/modules" ]; then
-        echo "Translating kernel build footprints to exact stock firmware signatures..."
         TARGET_KV_DIR=$(find "$MODULES_OUT/lib/modules" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+        KVER=$(basename "$TARGET_KV_DIR")
+
+        # Package only non-ramdisk (NetHunter) loadable modules flat in the root of nethunter-modules.zip
+        if [ $NETHUNTER_ENABLE -eq 1 ]; then
+            echo "Packaging NetHunter loadable modules (flat root, excluding ramdisk modules) into nethunter-modules.zip..."
+            NH_MOD_STAGE="$MODULES_OUT/nethunter_modules_stage"
+            rm -rf "$NH_MOD_STAGE" nethunter-modules.zip
+            mkdir -p "$NH_MOD_STAGE"
+
+            # Copy all non-ramdisk .ko modules flat into the zip root
+            find "$TARGET_KV_DIR/kernel" -name "*.ko" \
+                ! -path "*techpack/audio*" \
+                ! -path "*qcacld-3.0*" \
+                ! -name "cxd22xx.ko" \
+                ! -name "gspca_main.ko" \
+                ! -name "rmnet_perf.ko" \
+                ! -name "rmnet_shs.ko" \
+                ! -name "wmc_drv.ko" \
+                ! -name "tcp_bic.ko" \
+                ! -name "tcp_westwood.ko" \
+                ! -name "tcp_htcp.ko" | while read -r nh_mod; do
+                cp "$nh_mod" "$NH_MOD_STAGE/$(basename "$nh_mod")"
+            done
+            find "$NH_MOD_STAGE" -name "*.ko" -type f -exec chmod 644 {} +
+
+            # Build flat modules.dep in the zip root for only the modules present in NH_MOD_STAGE
+            : > "$NH_MOD_STAGE/modules.dep"
+            if [ -f "$TARGET_KV_DIR/modules.dep" ]; then
+                while IFS= read -r dep_line; do
+                    mod_target=$(basename "${dep_line%%:*}")
+                    if [ -f "$NH_MOD_STAGE/$mod_target" ]; then
+                        dep_rhs="${dep_line#*:}"
+                        flat_deps=""
+                        for dep in $dep_rhs; do
+                            flat_deps="$flat_deps $(basename "$dep")"
+                        done
+                        echo "${mod_target}:${flat_deps}" >> "$NH_MOD_STAGE/modules.dep"
+                    fi
+                done < "$TARGET_KV_DIR/modules.dep"
+            fi
+            chmod 644 "$NH_MOD_STAGE/modules.dep"
+
+            NH_MOD_ZIP="$(pwd)/nethunter-modules.zip"
+            (cd "$NH_MOD_STAGE" && zip -q -r9 "$NH_MOD_ZIP" ./*)
+            rm -rf "$NH_MOD_STAGE"
+            echo "Created [./nethunter-modules.zip]"
+        fi
+
+        echo "Translating kernel build footprints to exact stock firmware signatures..."
         FLAT_STAGE="$MODULES_OUT/flat_modules"
         mkdir -p "$FLAT_STAGE"
 
@@ -215,11 +299,21 @@ if grep -q "CONFIG_MODULES=y" "out/.config"; then
             cp "$TARGET_KV_DIR/kernel/drivers/staging/qcacld-3.0/wlan.ko" "$FLAT_STAGE/qca_cld3_qca6390.ko"
         fi
 
-        #Gather any remaining compiled system driver binaries
-        find "$TARGET_KV_DIR/kernel" -name "*.ko" ! -path "*qcacld-3.0*" ! -path "*techpack/audio*" | while read -r misc_mod; do
-            base_name=$(basename "$misc_mod")
-            cp "$misc_mod" "$FLAT_STAGE/$base_name"
-        done
+        # Gather remaining stock system driver binaries for ramdisk
+        # (When NetHunter is enabled, keep only the exact stock misc modules in ramdisk so extra NH modules stay unloadable in nethunter-modules.zip)
+        if [ $NETHUNTER_ENABLE -eq 1 ]; then
+            for stock_mod in cxd22xx.ko gspca_main.ko rmnet_perf.ko rmnet_shs.ko wmc_drv.ko tcp_bic.ko tcp_westwood.ko tcp_htcp.ko; do
+                found_mod=$(find "$TARGET_KV_DIR/kernel" -name "$stock_mod" | head -n 1)
+                if [ -n "$found_mod" ]; then
+                    cp "$found_mod" "$FLAT_STAGE/$stock_mod"
+                fi
+            done
+        else
+            find "$TARGET_KV_DIR/kernel" -name "*.ko" ! -path "*qcacld-3.0*" ! -path "*techpack/audio*" | while read -r misc_mod; do
+                base_name=$(basename "$misc_mod")
+                cp "$misc_mod" "$FLAT_STAGE/$base_name"
+            done
+        fi
 
         # Clean out original upstream nested kernel directory structures
         rm -rf "$TARGET_KV_DIR/kernel"
@@ -232,56 +326,69 @@ if grep -q "CONFIG_MODULES=y" "out/.config"; then
         # Set file permissions 
         find "$TARGET_KV_DIR" -name "*.ko" -type f -exec chmod 644 {} +
 
-        # Genrate modules.dep
-        echo "Injecting verified stock modules.dep layout..."
+        # Generate modules.dep for ramdisk (/lib/modules)
+        echo "Injecting ramdisk modules.dep layout..."
         cat << 'EOF' > "$TARGET_KV_DIR/modules.dep"
-/vendor/lib/modules/audio_adsp_loader.ko: /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_stub.ko:
-/vendor/lib/modules/audio_tx_macro.ko: /vendor/lib/modules/audio_swr_ctrl.ko /vendor/lib/modules/audio_swr.ko /vendor/lib/modules/audio_wcd_core.ko /vendor/lib/modules/audio_bolero_cdc.ko /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/tcp_westwood.ko:
-/vendor/lib/modules/audio_wcd9xxx.ko: /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_q6_notifier.ko: /vendor/lib/modules/audio_q6_pdr.ko
-/vendor/lib/modules/audio_wcd_core.ko:
-/vendor/lib/modules/audio_wsa883x.ko: /vendor/lib/modules/audio_swr.ko /vendor/lib/modules/audio_wcd_core.ko
-/vendor/lib/modules/audio_snd_event.ko:
-/vendor/lib/modules/cxd22xx.ko:
-/vendor/lib/modules/audio_machine_kona.ko: /vendor/lib/modules/audio_wcd938x.ko /vendor/lib/modules/audio_mbhc.ko /vendor/lib/modules/audio_es9218.ko /vendor/lib/modules/audio_wcd9xxx.ko /vendor/lib/modules/audio_wsa881x.ko /vendor/lib/modules/audio_wsa883x.ko /vendor/lib/modules/audio_swr.ko /vendor/lib/modules/audio_wcd_core.ko /vendor/lib/modules/audio_bolero_cdc.ko /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_rx_macro.ko: /vendor/lib/modules/audio_swr_ctrl.ko /vendor/lib/modules/audio_swr.ko /vendor/lib/modules/audio_wcd_core.ko /vendor/lib/modules/audio_bolero_cdc.ko /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_wcd938x.ko: /vendor/lib/modules/audio_mbhc.ko /vendor/lib/modules/audio_es9218.ko /vendor/lib/modules/audio_wcd9xxx.ko /vendor/lib/modules/audio_swr.ko /vendor/lib/modules/audio_wcd_core.ko /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_swr_ctrl.ko: /vendor/lib/modules/audio_swr.ko /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_tfa9878.ko: /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_va_macro.ko: /vendor/lib/modules/audio_swr_ctrl.ko /vendor/lib/modules/audio_swr.ko /vendor/lib/modules/audio_wcd_core.ko /vendor/lib/modules/audio_bolero_cdc.ko /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_usf.ko: /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/wmc_drv.ko:
-/vendor/lib/modules/audio_bolero_cdc.ko: /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/rmnet_perf.ko:
-/vendor/lib/modules/audio_wsa_macro.ko: /vendor/lib/modules/audio_swr_ctrl.ko /vendor/lib/modules/audio_swr.ko /vendor/lib/modules/audio_wcd_core.ko /vendor/lib/modules/audio_bolero_cdc.ko /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_wcd938x_slave.ko: /vendor/lib/modules/audio_swr.ko
-/vendor/lib/modules/audio_apr.ko: /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/tcp_htcp.ko:
-/vendor/lib/modules/audio_native.ko: /vendor/lib/modules/audio_platform.ko /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_platform.ko: /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_q6_pdr.ko:
-/vendor/lib/modules/audio_hdmi.ko:
-/vendor/lib/modules/audio_q6.ko: /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/audio_swr.ko:
-/vendor/lib/modules/qca_cld3_qca6390.ko:
-/vendor/lib/modules/audio_es9218.ko:
-/vendor/lib/modules/audio_pinctrl_lpi.ko: /vendor/lib/modules/audio_q6.ko /vendor/lib/modules/audio_apr.ko /vendor/lib/modules/audio_q6_notifier.ko /vendor/lib/modules/audio_q6_pdr.ko /vendor/lib/modules/audio_snd_event.ko
-/vendor/lib/modules/gspca_main.ko:
-/vendor/lib/modules/audio_wsa881x.ko: /vendor/lib/modules/audio_swr.ko /vendor/lib/modules/audio_wcd_core.ko
-/vendor/lib/modules/rmnet_shs.ko:
-/vendor/lib/modules/audio_mbhc.ko: /vendor/lib/modules/audio_es9218.ko
-/vendor/lib/modules/audio_pinctrl_wcd.ko:
+/lib/modules/audio_adsp_loader.ko: /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_stub.ko:
+/lib/modules/audio_tx_macro.ko: /lib/modules/audio_swr_ctrl.ko /lib/modules/audio_swr.ko /lib/modules/audio_wcd_core.ko /lib/modules/audio_bolero_cdc.ko /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/tcp_westwood.ko:
+/lib/modules/tcp_bic.ko:
+/lib/modules/audio_wcd9xxx.ko: /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_q6_notifier.ko: /lib/modules/audio_q6_pdr.ko
+/lib/modules/audio_wcd_core.ko:
+/lib/modules/audio_wsa883x.ko: /lib/modules/audio_swr.ko /lib/modules/audio_wcd_core.ko
+/lib/modules/audio_snd_event.ko:
+/lib/modules/cxd22xx.ko:
+/lib/modules/audio_machine_kona.ko: /lib/modules/audio_wcd938x.ko /lib/modules/audio_mbhc.ko /lib/modules/audio_es9218.ko /lib/modules/audio_wcd9xxx.ko /lib/modules/audio_wsa881x.ko /lib/modules/audio_wsa883x.ko /lib/modules/audio_swr.ko /lib/modules/audio_wcd_core.ko /lib/modules/audio_bolero_cdc.ko /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_rx_macro.ko: /lib/modules/audio_swr_ctrl.ko /lib/modules/audio_swr.ko /lib/modules/audio_wcd_core.ko /lib/modules/audio_bolero_cdc.ko /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_wcd938x.ko: /lib/modules/audio_mbhc.ko /lib/modules/audio_es9218.ko /lib/modules/audio_wcd9xxx.ko /lib/modules/audio_swr.ko /lib/modules/audio_wcd_core.ko /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_swr_ctrl.ko: /lib/modules/audio_swr.ko /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_tfa9878.ko: /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_va_macro.ko: /lib/modules/audio_swr_ctrl.ko /lib/modules/audio_swr.ko /lib/modules/audio_wcd_core.ko /lib/modules/audio_bolero_cdc.ko /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_usf.ko: /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/wmc_drv.ko:
+/lib/modules/audio_bolero_cdc.ko: /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/rmnet_perf.ko:
+/lib/modules/audio_wsa_macro.ko: /lib/modules/audio_swr_ctrl.ko /lib/modules/audio_swr.ko /lib/modules/audio_wcd_core.ko /lib/modules/audio_bolero_cdc.ko /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_wcd938x_slave.ko: /lib/modules/audio_swr.ko
+/lib/modules/audio_apr.ko: /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/tcp_htcp.ko:
+/lib/modules/audio_native.ko: /lib/modules/audio_platform.ko /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_platform.ko: /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_q6_pdr.ko:
+/lib/modules/audio_hdmi.ko:
+/lib/modules/audio_q6.ko: /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/audio_swr.ko:
+/lib/modules/qca_cld3_qca6390.ko:
+/lib/modules/audio_es9218.ko:
+/lib/modules/audio_pinctrl_lpi.ko: /lib/modules/audio_q6.ko /lib/modules/audio_apr.ko /lib/modules/audio_q6_notifier.ko /lib/modules/audio_q6_pdr.ko /lib/modules/audio_snd_event.ko
+/lib/modules/gspca_main.ko:
+/lib/modules/audio_wsa881x.ko: /lib/modules/audio_swr.ko /lib/modules/audio_wcd_core.ko
+/lib/modules/rmnet_shs.ko:
+/lib/modules/audio_mbhc.ko: /lib/modules/audio_es9218.ko
+/lib/modules/audio_pinctrl_wcd.ko:
 EOF
+
+        # Generate modules.load for first-stage init
+        find "$TARGET_KV_DIR" -maxdepth 1 -name "*.ko" -printf "%f\n" | sort > "$TARGET_KV_DIR/modules.load"
 
         touch "$TARGET_KV_DIR/modules.alias" "$TARGET_KV_DIR/modules.softdep"
         
-        # Copy Modules to Anykernel Directory
-        echo "Copying Modules into AnyKernel modules directory..."
-        cp -r "$TARGET_KV_DIR"/* anykernel/modules/vendor/lib/modules/
-        chmod 644 anykernel/modules/vendor/lib/modules/*
-        echo "Modules Copied Successfully"
+        # Integrate Modules into AnyKernel Ramdisk (/lib/modules/)
+        echo "Integrating modules into AnyKernel ramdisk (/lib/modules/)..."
+        rm -rf anykernel/modules anykernel/ramdisk/lib/modules
+        mkdir -p anykernel/ramdisk/lib/modules
+        cp -r "$TARGET_KV_DIR"/* anykernel/ramdisk/lib/modules/
+        chmod 755 anykernel/ramdisk anykernel/ramdisk/lib anykernel/ramdisk/lib/modules
+        chmod 644 anykernel/ramdisk/lib/modules/*
+
+        # Configure AnyKernel3 to install modules via ramdisk instead of /vendor
+        sed -i 's/^do\.modules=1/do.modules=0/' anykernel/anykernel.sh
+        if ! grep -q '\$ramdisk/lib/modules' anykernel/anykernel.sh; then
+            sed -i '/chmod -R 750 \$ramdisk\/\*;/a chmod 755 $ramdisk/lib $ramdisk/lib/modules;\nchmod 644 $ramdisk/lib/modules/*;' anykernel/anykernel.sh
+        fi
+        echo "Modules Integrated into Ramdisk Successfully"
     fi
 fi
 
