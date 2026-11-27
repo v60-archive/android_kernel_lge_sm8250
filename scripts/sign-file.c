@@ -27,7 +27,8 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/err.h>
-#include <openssl/engine.h>
+#include <openssl/store.h>
+#include <openssl/ui.h>
 
 /*
  * OpenSSL 3.0 deprecates the OpenSSL's ENGINE API.
@@ -99,18 +100,6 @@ static void display_openssl_errors(int l)
 	}
 }
 
-#ifndef OPENSSL_NO_ENGINE
-static void drain_openssl_errors(void)
-{
-	const char *file;
-	int line;
-
-	if (ERR_peek_error() == 0)
-		return;
-	while (ERR_get_error_line(&file, &line)) {}
-}
-#endif
-
 #define ERR(cond, fmt, ...)				\
 	do {						\
 		bool __cond = (cond);			\
@@ -141,32 +130,57 @@ static int pem_pw_cb(char *buf, int len, int w, void *v)
 	return pwlen;
 }
 
+static int ui_read_string(UI *ui, UI_STRING *uis)
+{
+	if (UI_get_string_type(uis) == UIT_PROMPT && key_pass) {
+		UI_set_result(ui, uis, key_pass);
+		return 1;
+	}
+	return 0;
+}
+
+static UI_METHOD *get_ui_method(void)
+{
+	UI_METHOD *ui_method = UI_create_method("sign-file");
+
+	if (!ui_method)
+		return NULL;
+	UI_method_set_reader(ui_method, ui_read_string);
+	return ui_method;
+}
+
 static EVP_PKEY *read_private_key(const char *private_key_name)
 {
 	EVP_PKEY *private_key;
 	BIO *b;
 
-#ifndef OPENSSL_NO_ENGINE
 	if (!strncmp(private_key_name, "pkcs11:", 7)) {
-		ENGINE *e;
+		OSSL_STORE_CTX *store;
+		OSSL_STORE_INFO *info;
+		UI_METHOD *ui_method = get_ui_method();
 
-		ENGINE_load_builtin_engines();
-		drain_openssl_errors();
-		e = ENGINE_by_id("pkcs11");
-		ERR(!e, "Load PKCS#11 ENGINE");
-		if (ENGINE_init(e))
-			drain_openssl_errors();
-		else
-			ERR(1, "ENGINE_init");
-		if (key_pass)
-			ERR(!ENGINE_ctrl_cmd_string(e, "PIN", key_pass, 0),
-			    "Set PKCS#11 PIN");
-		private_key = ENGINE_load_private_key(e, private_key_name,
-						      NULL, NULL);
+		ERR(!ui_method, "UI_create_method");
+		store = OSSL_STORE_open(private_key_name, ui_method, NULL, NULL, NULL);
+		ERR(!store, "OSSL_STORE_open");
+		ERR(!OSSL_STORE_expect(store, OSSL_STORE_INFO_PKEY), "OSSL_STORE_expect");
+
+		private_key = NULL;
+		while (!OSSL_STORE_eof(store)) {
+			info = OSSL_STORE_load(store);
+			if (!info)
+				continue;
+			if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_PKEY) {
+				private_key = OSSL_STORE_INFO_get1_PKEY(info);
+				OSSL_STORE_INFO_free(info);
+				break;
+			}
+			OSSL_STORE_INFO_free(info);
+		}
+		OSSL_STORE_close(store);
+		UI_destroy_method(ui_method);
 		ERR(!private_key, "%s", private_key_name);
 		return private_key;
 	}
-#endif
 
 	b = BIO_new_file(private_key_name, "rb");
 	ERR(!b, "%s", private_key_name);
