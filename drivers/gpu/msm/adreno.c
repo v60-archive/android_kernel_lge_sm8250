@@ -2712,6 +2712,34 @@ static int adreno_prop_gaming_bin(struct kgsl_device *device,
 	return -EINVAL;
 }
 
+static u32 adreno_get_vk_device_id(struct kgsl_device *device)
+{
+	static u32 device_id;
+	int ret;
+
+	if (device_id)
+		return device_id;
+
+	ret = of_property_read_u32(device->pdev->dev.of_node,
+			"qcom,vk-device-id", &device_id);
+	if (!ret)
+		return device_id;
+
+	device_id = ADRENO_DEVICE(device)->chipid;
+	return device_id;
+}
+
+static int adreno_prop_gpu_model(struct kgsl_device *device,
+		struct kgsl_device_getproperty *param)
+{
+	struct kgsl_gpu_model model = {0};
+
+	device->ftbl->gpu_model(device, model.gpu_model,
+			sizeof(model.gpu_model));
+
+	return copy_prop(param, &model, sizeof(model));
+}
+
 static int adreno_prop_u32(struct kgsl_device *device,
 		struct kgsl_device_getproperty *param)
 {
@@ -2730,6 +2758,10 @@ static int adreno_prop_u32(struct kgsl_device *device,
 		val = adreno_support_64bit(adreno_dev) ? 48 : 32;
 	else if (param->type == KGSL_PROP_SPEED_BIN)
 		val = adreno_dev->speed_bin;
+	else if (param->type == KGSL_PROP_VK_DEVICE_ID)
+		val = adreno_get_vk_device_id(device);
+	else if (param->type == KGSL_PROP_IS_LPAC_ENABLED)
+		val = 0;
 
 	return copy_prop(param, &val, sizeof(val));
 }
@@ -2753,6 +2785,9 @@ static const struct {
 	{ KGSL_PROP_DEVICE_BITNESS, adreno_prop_u32 },
 	{ KGSL_PROP_SPEED_BIN, adreno_prop_u32 },
 	{ KGSL_PROP_GAMING_BIN, adreno_prop_gaming_bin },
+	{ KGSL_PROP_GPU_MODEL, adreno_prop_gpu_model },
+	{ KGSL_PROP_VK_DEVICE_ID, adreno_prop_u32 },
+	{ KGSL_PROP_IS_LPAC_ENABLED, adreno_prop_u32 },
 };
 
 static int adreno_getproperty(struct kgsl_device *device,
