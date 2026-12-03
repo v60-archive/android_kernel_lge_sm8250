@@ -1460,7 +1460,8 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 			goto error;
 		}
 #ifdef CONFIG_LGE_USB_GADGET
-		strlcpy(ncm_opts->net->name, "usb%d",
+		strlcpy(ncm_opts->net->name,
+			ncm_opts->ifname[0] ? ncm_opts->ifname : "usb%d",
 			sizeof(ncm_opts->net->name));
 		if (!gether_set_host_addr(ncm_opts->net, host_addr))
 			pr_info("using previous host ethernet address: %s\n", host_addr);
@@ -1621,16 +1622,175 @@ static inline struct f_ncm_opts *to_f_ncm_opts(struct config_item *item)
 USB_ETHERNET_CONFIGFS_ITEM(ncm);
 
 /* f_ncm_opts_dev_addr */
-USB_ETHERNET_CONFIGFS_ITEM_ATTR_DEV_ADDR(ncm);
+static ssize_t ncm_opts_dev_addr_show(struct config_item *item, char *page)
+{
+	struct f_ncm_opts *opts = to_f_ncm_opts(item);
+	int result;
+
+	mutex_lock(&opts->lock);
+	result = opts->net ? gether_get_dev_addr(opts->net, page, PAGE_SIZE)
+			   : -ENODEV;
+	mutex_unlock(&opts->lock);
+
+	return result;
+}
+
+static ssize_t ncm_opts_dev_addr_store(struct config_item *item,
+				       const char *page, size_t len)
+{
+	struct f_ncm_opts *opts = to_f_ncm_opts(item);
+	int ret;
+
+	mutex_lock(&opts->lock);
+	if (opts->refcnt) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!opts->net) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	ret = gether_set_dev_addr(opts->net, page);
+	if (!ret)
+		ret = len;
+out:
+	mutex_unlock(&opts->lock);
+	return ret;
+}
+
+CONFIGFS_ATTR(ncm_opts_, dev_addr);
 
 /* f_ncm_opts_host_addr */
-USB_ETHERNET_CONFIGFS_ITEM_ATTR_HOST_ADDR(ncm);
+static ssize_t ncm_opts_host_addr_show(struct config_item *item, char *page)
+{
+	struct f_ncm_opts *opts = to_f_ncm_opts(item);
+	int result;
+
+	mutex_lock(&opts->lock);
+	result = opts->net ? gether_get_host_addr(opts->net, page, PAGE_SIZE)
+			   : -ENODEV;
+	mutex_unlock(&opts->lock);
+
+	return result;
+}
+
+static ssize_t ncm_opts_host_addr_store(struct config_item *item,
+					const char *page, size_t len)
+{
+	struct f_ncm_opts *opts = to_f_ncm_opts(item);
+	int ret;
+
+	mutex_lock(&opts->lock);
+	if (opts->refcnt) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!opts->net) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	ret = gether_set_host_addr(opts->net, page);
+	if (!ret)
+		ret = len;
+out:
+	mutex_unlock(&opts->lock);
+	return ret;
+}
+
+CONFIGFS_ATTR(ncm_opts_, host_addr);
 
 /* f_ncm_opts_qmult */
-USB_ETHERNET_CONFIGFS_ITEM_ATTR_QMULT(ncm);
+static ssize_t ncm_opts_qmult_show(struct config_item *item, char *page)
+{
+	struct f_ncm_opts *opts = to_f_ncm_opts(item);
+	int ret;
+
+	mutex_lock(&opts->lock);
+	ret = opts->net ? sprintf(page, "%d\n", gether_get_qmult(opts->net))
+			: -ENODEV;
+	mutex_unlock(&opts->lock);
+
+	return ret;
+}
+
+static ssize_t ncm_opts_qmult_store(struct config_item *item,
+				    const char *page, size_t len)
+{
+	struct f_ncm_opts *opts = to_f_ncm_opts(item);
+	u8 val;
+	int ret;
+
+	mutex_lock(&opts->lock);
+	if (opts->refcnt) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!opts->net) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	ret = kstrtou8(page, 0, &val);
+	if (ret)
+		goto out;
+
+	gether_set_qmult(opts->net, val);
+	ret = len;
+out:
+	mutex_unlock(&opts->lock);
+	return ret;
+}
+
+CONFIGFS_ATTR(ncm_opts_, qmult);
 
 /* f_ncm_opts_ifname */
-USB_ETHERNET_CONFIGFS_ITEM_ATTR_IFNAME(ncm);
+static ssize_t ncm_opts_ifname_show(struct config_item *item, char *page)
+{
+	struct f_ncm_opts *opts = to_f_ncm_opts(item);
+	int ret;
+
+	mutex_lock(&opts->lock);
+	if (opts->net)
+		ret = gether_get_ifname(opts->net, page, PAGE_SIZE);
+	else
+		ret = snprintf(page, PAGE_SIZE, "%s\n",
+			       opts->ifname[0] ? opts->ifname : "usb%d");
+	mutex_unlock(&opts->lock);
+
+	return ret;
+}
+
+static ssize_t ncm_opts_ifname_store(struct config_item *item,
+				     const char *page, size_t len)
+{
+	struct f_ncm_opts *opts = to_f_ncm_opts(item);
+	int ret = -EBUSY;
+
+	mutex_lock(&opts->lock);
+	if (!opts->refcnt) {
+		if (opts->net) {
+			ret = gether_set_ifname(opts->net, page, len);
+		} else {
+			size_t copy_len = len;
+
+			while (copy_len > 0 && page[copy_len - 1] == '\n')
+				copy_len--;
+			if (!copy_len || copy_len >= sizeof(opts->ifname)) {
+				ret = -EINVAL;
+			} else {
+				memcpy(opts->ifname, page, copy_len);
+				opts->ifname[copy_len] = '\0';
+				ret = 0;
+			}
+		}
+	}
+	mutex_unlock(&opts->lock);
+	return ret ?: len;
+}
+
+CONFIGFS_ATTR(ncm_opts_, ifname);
 
 static struct configfs_attribute *ncm_attrs[] = {
 	&ncm_opts_attr_dev_addr,
