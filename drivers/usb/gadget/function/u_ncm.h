@@ -13,12 +13,14 @@
 #ifndef U_NCM_H
 #define U_NCM_H
 
+#include <linux/if.h>
 #include <linux/usb/composite.h>
 
 struct f_ncm_opts {
 	struct usb_function_instance	func_inst;
 	struct net_device		*net;
 	bool				bound;
+	char				ifname[IFNAMSIZ];
 
 	struct config_group		*ncm_interf_group;
 	struct usb_os_desc		ncm_os_desc;
