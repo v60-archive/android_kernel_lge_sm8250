@@ -534,12 +534,13 @@ int schedtune_set_touch_boost(int status) {
 
 #ifdef CONFIG_SCHED_WALT
 	for (idx = 0; idx < BOOSTGROUPS_COUNT; idx++) {
-		if (allocated_group[idx]->colocate == 1)
+		if (allocated_group[idx] && allocated_group[idx]->colocate == 1)
 			break;
 	}
 	printk("[CAS] touch boost = status: %d, idx: %d ", status, idx);
 
-	if (!allocated_group[idx] || allocated_group[idx]->colocate != 1)
+	if (idx >= BOOSTGROUPS_COUNT || !allocated_group[idx] ||
+	    allocated_group[idx]->colocate != 1)
 		return 0;
 #else
 	return 0;
