@@ -27,6 +27,9 @@
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/sched.h>
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+#include <linux/sched_assist/sched_assist_common.h>
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 
 DEFINE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
 
@@ -4349,6 +4352,9 @@ static void __sched notrace __schedule(bool preempt)
 	}
 
 	next = pick_next_task(rq, prev, &rf);
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+	prev->enqueue_time = rq->clock;
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 	clear_tsk_need_resched(prev);
 	clear_preempt_need_resched();
 
@@ -7390,6 +7396,10 @@ void __init sched_init(void)
 		walt_sched_init_rq(rq);
 
 		INIT_LIST_HEAD(&rq->cfs_tasks);
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+		INIT_LIST_HEAD(&rq->ux_thread_list);
+		raw_spin_lock_init(&rq->ux_list_lock);
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 
 		rq_attach_root(rq, &def_root_domain);
 #ifdef CONFIG_NO_HZ_COMMON

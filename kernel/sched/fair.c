@@ -21,6 +21,9 @@
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
  */
 #include "sched.h"
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+#include <linux/sched_assist/sched_assist_common.h>
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 
 #include <trace/events/sched.h>
 
@@ -4193,6 +4196,9 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
 		se->vruntime = vruntime;
 	else
 		se->vruntime = max_vruntime(se->vruntime, vruntime);
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+	place_entity_adjust_ux_task(cfs_rq, se, initial);
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 }
 
 static void check_enqueue_throttle(struct cfs_rq *cfs_rq);
@@ -4499,6 +4505,10 @@ pick_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *curr)
 		left = curr;
 
 	se = left; /* ideally we run the leftmost entity */
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+	if (should_ux_task_skip_further_check(se))
+		return se;
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 
 	/*
 	 * Avoid running the skip buddy, if running something else can
@@ -5528,6 +5538,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 * estimated utilization, before we update schedutil.
 	 */
 	util_est_enqueue(&rq->cfs, p);
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+	enqueue_ux_thread(rq, p);
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 
 	/*
 	 * The code below (indirectly) updates schedutil which looks at
@@ -5651,6 +5664,9 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 * current task is not more accounted for in the selection of the OPP.
 	 */
 	schedtune_dequeue_task(p, cpu_of(rq));
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+	dequeue_ux_thread(rq, p);
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 
 	for_each_sched_entity(se) {
 		cfs_rq = cfs_rq_of(se);
@@ -7004,6 +7020,13 @@ static void find_best_target(struct sched_domain *sd, cpumask_t *cpus,
 	 */
 	prefer_idle = uclamp_latency_sensitive(p);
 	boosted = fbt_env->boosted || uclamp_boosted(p);
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+	if (test_task_ux(p)) {
+		prefer_idle = true;
+		if (is_heavy_ux_task(p) || sched_assist_scene(SA_LAUNCH | SA_SLIDE | SA_ANIM | SA_INPUT))
+			boosted = true;
+	}
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 	if (prefer_idle && boosted)
 		target_capacity = 0;
 
@@ -8232,6 +8255,14 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 */
 	if (unlikely(p->policy != SCHED_NORMAL) || !sched_feat(WAKEUP_PREEMPTION))
 		return;
+
+#ifdef OPLUS_FEATURE_SCHED_ASSIST
+	if (should_ux_preempt_wakeup(p, curr)) {
+		if (!next_buddy_marked)
+			set_next_buddy(pse);
+		goto preempt;
+	}
+#endif /* OPLUS_FEATURE_SCHED_ASSIST */
 
 	find_matching_se(&se, &pse);
 	update_curr(cfs_rq_of(se));

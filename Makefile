@@ -1009,6 +1009,10 @@ include scripts/Makefile.kasan
 include scripts/Makefile.extrawarn
 include scripts/Makefile.ubsan
 
+ifdef CONFIG_OPLUS_FEATURE_SCHED_ASSIST
+KBUILD_CFLAGS += -DOPLUS_FEATURE_SCHED_ASSIST
+endif
+
 # Add any arch overrides and user supplied CPPFLAGS, AFLAGS and CFLAGS as the
 # last assignments
 KBUILD_CPPFLAGS += $(ARCH_CPPFLAGS) $(KCPPFLAGS)
